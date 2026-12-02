@@ -5,12 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import React, {type ReactNode} from 'react';
+import {useEffect, useState, type ReactNode} from 'react';
 import {Route} from 'react-router-dom';
 import ClientLifecyclesDispatcher, {
   dispatchLifecycleAction,
 } from './ClientLifecyclesDispatcher';
-import ExecutionEnvironment from './exports/ExecutionEnvironment';
 import preload from './preload';
 import type {Location} from 'history';
 
@@ -18,80 +17,88 @@ type Props = {
   readonly location: Location;
   readonly children: ReactNode;
 };
-type State = {
-  nextRouteHasLoaded: boolean;
+
+type LocationState = {
+  readonly currentLocation: Location;
+  readonly previousLocation: Location | null;
 };
 
-class PendingNavigation extends React.Component<Props, State> {
-  private previousLocation: Location | null;
-  private routeUpdateCleanupCb: () => void;
+export default function PendingNavigation({
+  location,
+  children,
+}: Props): ReactNode {
+  const [initialLocation] = useState(location);
+  const [{currentLocation, previousLocation}, setLocationState] =
+    useState<LocationState>({
+      currentLocation: location,
+      previousLocation: null,
+    });
 
-  constructor(props: Props) {
-    super(props);
+  useEffect(() => {
+    return dispatchLifecycleAction('onRouteUpdate', {
+      previousLocation: null,
+      location: initialLocation,
+    });
+  }, [initialLocation]);
 
-    // previousLocation doesn't affect rendering, hence not stored in state.
-    this.previousLocation = null;
-    this.routeUpdateCleanupCb = ExecutionEnvironment.canUseDOM
-      ? dispatchLifecycleAction('onRouteUpdate', {
-          previousLocation: null,
-          location: this.props.location,
-        })
-      : () => {};
-    this.state = {
-      nextRouteHasLoaded: true,
-    };
-  }
-
-  // Intercept location update and still show current route until next route
-  // is done loading.
-  override shouldComponentUpdate(nextProps: Props, nextState: State): boolean {
-    if (nextProps.location === this.props.location) {
-      // `nextRouteHasLoaded` is false means there's a pending route transition.
-      // Don't update until it's done.
-      return nextState.nextRouteHasLoaded;
+  useEffect(() => {
+    if (location === currentLocation) {
+      return undefined;
     }
 
-    // props.location being different means the router is trying to navigate to
-    // a new route. We will preload the new route.
-    const nextLocation = nextProps.location;
-    // Save the location first.
-    this.previousLocation = this.props.location;
-    this.setState({nextRouteHasLoaded: false});
-    this.routeUpdateCleanupCb = dispatchLifecycleAction('onRouteUpdate', {
-      previousLocation: this.previousLocation,
-      location: nextLocation,
+    let cancelled = false;
+    let cleanedUp = false;
+
+    const cleanup = dispatchLifecycleAction('onRouteUpdate', {
+      previousLocation: currentLocation,
+      location,
     });
+
+    const runCleanup = () => {
+      if (!cleanedUp) {
+        cleanedUp = true;
+        cleanup();
+      }
+    };
 
     // Load data while the old screen remains. Force preload instead of using
     // `window.docusaurus`, because we want to avoid loading screen even when
     // user is on saveData
-    preload(nextLocation.pathname)
+    preload(location.pathname)
       .then(() => {
-        this.routeUpdateCleanupCb();
-        this.setState({nextRouteHasLoaded: true});
+        if (cancelled) {
+          return;
+        }
+        runCleanup();
+        setLocationState({
+          currentLocation: location,
+          previousLocation: currentLocation,
+        });
       })
       .catch((e: unknown) => {
+        if (cancelled) {
+          return;
+        }
         console.warn(e);
         // If chunk loading failed, it could be because the path to a chunk
         // no longer exists due to a new deployment. Force refresh the page
         // instead of just not navigating.
         window.location.reload();
       });
-    return false;
-  }
 
-  override render(): ReactNode {
-    const {children, location} = this.props;
-    // Use a controlled <Route> to trick all descendants into rendering the old
-    // location.
-    return (
-      <ClientLifecyclesDispatcher
-        previousLocation={this.previousLocation}
-        location={location}>
-        <Route location={location} render={() => children} />
-      </ClientLifecyclesDispatcher>
-    );
-  }
+    return () => {
+      cancelled = true;
+      runCleanup();
+    };
+  }, [location, currentLocation]);
+
+  // Use a controlled <Route> to trick all descendants into rendering the old
+  // location while the next route is preloading.
+  return (
+    <ClientLifecyclesDispatcher
+      previousLocation={previousLocation}
+      location={currentLocation}>
+      <Route location={currentLocation} render={() => children} />
+    </ClientLifecyclesDispatcher>
+  );
 }
-
-export default PendingNavigation;
